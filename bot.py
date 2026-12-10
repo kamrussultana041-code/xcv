@@ -17,6 +17,16 @@ DATA_FILE = Path("giveaways.json")
 TOKEN = os.getenv("DISCORD_TOKEN")
 PORT = int(os.getenv("PORT", "8080"))
 
+# --- Auto Group Finder Settings ---
+# Option A (Recommended): Set FINDER_CHANNEL_ID in Render -> Environment.
+# Option B: Replace 0 below with your private Discord Channel ID directly.
+DEFAULT_FINDER_CHANNEL_ID = 0
+
+FINDER_CHANNEL_ID = int(os.getenv("FINDER_CHANNEL_ID", str(DEFAULT_FINDER_CHANNEL_ID)) or "0")
+FINDER_MIN_ROBUX = int(os.getenv("FINDER_MIN_ROBUX", "100"))
+FINDER_MIN_ID = int(os.getenv("FINDER_MIN_ID", "1000000"))
+FINDER_MAX_ID = int(os.getenv("FINDER_MAX_ID", "17000000"))
+
 intents = discord.Intents.default()
 intents.members = True
 
@@ -238,27 +248,14 @@ class GiveawayBot(commands.Bot):
         self.dirty: bool = False
         self.web_runner: web.AppRunner | None = None
         self.http_session: aiohttp.ClientSession | None = None
-
-        # Unclaimed Roblox Group Finder state
         self.scanner_task: asyncio.Task | None = None
-        self.scanner_stats: dict = {
-            "running": False,
-            "channel_id": None,
-            "min_robux": 100,
-            "min_id": 1_000_000,
-            "max_id": 17_000_000,
-            "scanned": 0,
-            "unclaimed_active": 0,
-            "hits": 0,
-            "rate_limits": 0,
-            "found_ids": set(),
-        }
+        self.found_group_ids: set[int] = set()
 
     async def start_webserver(self):
         app = web.Application()
 
         async def health_check(request: web.Request) -> web.Response:
-            return web.Response(text="Giveaway Bot is online!")
+            return web.Response(text="Giveaway Bot & Auto Group Finder is online!")
 
         app.router.add_get("/", health_check)
         self.web_runner = web.AppRunner(app)
@@ -289,13 +286,10 @@ class GiveawayBot(commands.Bot):
             await self.web_runner.cleanup()
         await super().close()
 
-    # ---------- Roblox Group Verification Helpers ----------
+    # ---------- Auto Roblox Unclaimed Group Finder ----------
 
     async def inspect_roblox_group(self, group_id: int) -> tuple[dict | None, bool]:
-        """
-        Inspects a single Roblox group via v1 API + public currency API.
-        Returns: (group_report_dict_or_None, was_rate_limited)
-        """
+        """Checks Roblox v1 group status (filters deactivated/locked) + public Robux funds."""
         if not self.http_session:
             return None, False
 
@@ -313,11 +307,11 @@ class GiveawayBot(commands.Bot):
         if "errors" in info or not info.get("id"):
             return None, False
 
-        is_locked = bool(info.get("isLocked", False))
-        owner = info.get("owner")
-        public_entry = bool(info.get("publicEntryAllowed", False))
+        # Skip deactivated/locked, owned, or closed groups immediately before checking funds
+        if bool(info.get("isLocked", False)) or info.get("owner") is not None or not bool(info.get("publicEntryAllowed", False)):
+            return None, False
 
-        # Fetch public group funds (returns None if funds are private / 403)
+        # Fetch public Robux funds (returns None if funds are private / 403)
         robux: int | None = None
         funds_url = f"https://economy.roblox.com/v1/groups/{group_id}/currency"
         try:
@@ -335,42 +329,49 @@ class GiveawayBot(commands.Bot):
             "id": info["id"],
             "name": info.get("name", "Unknown Group"),
             "members": info.get("memberCount", 0),
-            "owner": owner,
-            "is_locked": is_locked,
-            "public_entry": public_entry,
             "robux": robux,
             "url": f"https://www.roblox.com/groups/{info['id']}",
         }, False
 
-    async def run_group_scanner(self, channel_id: int, min_robux: int, min_id: int, max_id: int):
-        """Background scanner that batch-checks Roblox groups and posts unclaimed active groups with 100+ Robux."""
-        stats = self.scanner_stats
-        stats.update(
-            {
-                "running": True,
-                "channel_id": channel_id,
-                "min_robux": min_robux,
-                "min_id": min_id,
-                "max_id": max_id,
-                "scanned": 0,
-                "unclaimed_active": 0,
-                "hits": 0,
-                "rate_limits": 0,
-                "found_ids": set(),
-            }
+    async def auto_group_scanner(self):
+        """Runs automatically on boot and posts unclaimed, active groups with 100+ public Robux."""
+        await self.wait_until_ready()
+
+        if FINDER_CHANNEL_ID <= 0:
+            print("[Scanner] Disabled: Set FINDER_CHANNEL_ID in Render Environment Variables to enable auto-scanning.")
+            return
+
+        channel = self.get_channel(FINDER_CHANNEL_ID)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(FINDER_CHANNEL_ID)
+            except discord.HTTPException as exc:
+                print(f"[Scanner] Could not access channel {FINDER_CHANNEL_ID}: {exc}")
+                return
+
+        if not isinstance(channel, discord.TextChannel):
+            print(f"[Scanner] Channel {FINDER_CHANNEL_ID} is not a text channel.")
+            return
+
+        print(
+            f"[Scanner] Auto-started -> Posting hits (>={FINDER_MIN_ROBUX} R$) "
+            f"from IDs {FINDER_MIN_ID:,}-{FINDER_MAX_ID:,} to #{channel.name}"
         )
 
+        scanned = 0
+        active_unclaimed = 0
+        hits = 0
         backoff = 3.0
+
         try:
-            while stats["running"]:
-                batch_ids = [random.randint(min_id, max_id) for _ in range(50)]
+            while not self.is_closed():
+                batch_ids = [random.randint(FINDER_MIN_ID, FINDER_MAX_ID) for _ in range(50)]
                 ids_param = ",".join(str(gid) for gid in batch_ids)
                 v2_url = f"https://groups.roblox.com/v2/groups?groupIds={ids_param}"
 
                 try:
                     async with self.http_session.get(v2_url) as resp:
                         if resp.status == 429:
-                            stats["rate_limits"] += 1
                             await asyncio.sleep(backoff)
                             backoff = min(backoff * 1.5, 45.0)
                             continue
@@ -384,22 +385,20 @@ class GiveawayBot(commands.Bot):
                     continue
 
                 groups = payload.get("data", [])
-                stats["scanned"] += len(batch_ids)
+                scanned += len(batch_ids)
 
-                # Candidate pre-filter: owner is None (unclaimed)
                 candidates = [
                     g["id"]
                     for g in groups
-                    if g.get("owner") is None and g.get("id") not in stats["found_ids"]
+                    if g.get("owner") is None and g.get("id") not in self.found_group_ids
                 ]
 
                 for gid in candidates:
-                    if not stats["running"]:
-                        break
+                    if self.is_closed():
+                        return
 
                     report, rate_limited = await self.inspect_roblox_group(gid)
                     if rate_limited:
-                        stats["rate_limits"] += 1
                         await asyncio.sleep(backoff)
                         backoff = min(backoff * 1.5, 45.0)
                         continue
@@ -407,49 +406,36 @@ class GiveawayBot(commands.Bot):
                     if not report:
                         continue
 
-                    # Strictly exclude deactivated (isLocked), owned, or closed groups
-                    if report["is_locked"] or report["owner"] is not None or not report["public_entry"]:
-                        continue
+                    active_unclaimed += 1
 
-                    stats["unclaimed_active"] += 1
-
-                    # Must have public Robux >= min_robux
-                    if report["robux"] is not None and report["robux"] >= min_robux:
-                        stats["found_ids"].add(gid)
-                        stats["hits"] += 1
-
-                        channel = self.get_channel(channel_id)
-                        if channel is None:
-                            try:
-                                channel = await self.fetch_channel(channel_id)
-                            except discord.HTTPException:
-                                channel = None
-
-                        if isinstance(channel, discord.TextChannel):
-                            embed = discord.Embed(
-                                title=f"💰 Unclaimed Group Found: {report['name']}",
-                                url=report["url"],
-                                color=discord.Color.green(),
-                                description=(
-                                    f"**Group ID:** `{report['id']}`\n"
-                                    f"**Public Group Funds:** **{report['robux']:,} Robux**\n"
-                                    f"**Members:** `{report['members']:,}`\n"
-                                    f"**Status:** ✅ Active (Not Locked) • Open to Join & Claim"
-                                ),
-                            )
-                            embed.set_footer(text="Claim this group first before hosting a giveaway for it!")
-                            try:
-                                await channel.send(embed=embed)
-                            except discord.HTTPException:
-                                pass
+                    if report["robux"] is not None and report["robux"] >= FINDER_MIN_ROBUX:
+                        self.found_group_ids.add(gid)
+                        hits += 1
+                        embed = discord.Embed(
+                            title=f"💰 Unclaimed Group Found: {report['name']}",
+                            url=report["url"],
+                            color=discord.Color.green(),
+                            description=(
+                                f"**Group ID:** `{report['id']}`\n"
+                                f"**Public Group Funds:** **{report['robux']:,} Robux**\n"
+                                f"**Members:** `{report['members']:,}`\n"
+                                f"**Status:** ✅ Active (Not Locked) • Open to Join & Claim"
+                            ),
+                        )
+                        embed.set_footer(text="Auto Group Finder • Claim before hosting a giveaway")
+                        try:
+                            await channel.send(embed=embed)
+                        except discord.HTTPException as exc:
+                            print(f"[Scanner] Failed to send embed: {exc}")
 
                     await asyncio.sleep(0.35)
+
+                if scanned % 1000 == 0:
+                    print(f"[Scanner] Progress: {scanned:,} checked | {active_unclaimed:,} active unclaimed | {hits} hits")
 
                 await asyncio.sleep(1.2)
         except asyncio.CancelledError:
             pass
-        finally:
-            stats["running"] = False
 
     # ---------- Giveaway Helpers ----------
 
@@ -565,6 +551,13 @@ async def on_message(message: discord.Message):
     await bot.process_commands(message)
 
 
+@bot.event
+async def on_ready():
+    print(f"[Bot] Logged in as {bot.user} (ID: {bot.user.id})")
+    if bot.scanner_task is None or bot.scanner_task.done():
+        bot.scanner_task = asyncio.create_task(bot.auto_group_scanner())
+
+
 # ================= GIVEAWAY COMMANDS =================
 
 @bot.tree.command(name="gstart", description="Start a giveaway with automatic requirement verification.")
@@ -668,114 +661,6 @@ async def greroll(interaction: discord.Interaction, message_id: str):
     await interaction.followup.send(f"🎉 New verified winner for **{gw['prize']}**: <@{new_winner}>!")
 
 
-# ================= ROBLOX UNCLAIMED GROUP FINDER COMMANDS =================
-
-@bot.tree.command(name="gfind_start", description="Scan for active, unclaimed Roblox groups with public Robux funds.")
-@app_commands.guild_only()
-@app_commands.checks.has_permissions(manage_guild=True)
-@app_commands.describe(
-    min_robux="Minimum public Robux funds required (default: 100)",
-    channel="Channel to post verified hits (defaults to current channel — use a private staff channel)",
-    min_id="Lowest Roblox Group ID to scan (default: 1000000)",
-    max_id="Highest Roblox Group ID to scan (default: 17000000)",
-)
-async def gfind_start(
-    interaction: discord.Interaction,
-    min_robux: app_commands.Range[int, 0, 1_000_000] = 100,
-    channel: discord.TextChannel | None = None,
-    min_id: app_commands.Range[int, 1, 50_000_000] = 1_000_000,
-    max_id: app_commands.Range[int, 1, 50_000_000] = 17_000_000,
-):
-    if bot.scanner_task and not bot.scanner_task.done():
-        await interaction.response.send_message(
-            "A group scan is already running. Use `/gfind_status` to check progress or `/gfind_stop` to stop it.",
-            ephemeral=True,
-        )
-        return
-    if min_id >= max_id:
-        await interaction.response.send_message("`min_id` must be smaller than `max_id`.", ephemeral=True)
-        return
-
-    target_channel = channel or interaction.channel
-    bot.scanner_task = asyncio.create_task(
-        bot.run_group_scanner(target_channel.id, min_robux, min_id, max_id)
-    )
-    await interaction.response.send_message(
-        f"✅ Started scanning Roblox groups (`{min_id:,}` – `{max_id:,}`).\n"
-        f"• **Filter:** Unclaimed (`owner = None`), Active (`isLocked = False`), Open (`publicEntryAllowed = True`), **≥ {min_robux:,} public Robux**\n"
-        f"• **Alert Channel:** {target_channel.mention}",
-        ephemeral=True,
-    )
-
-
-@bot.tree.command(name="gfind_stop", description="Stop the running Roblox unclaimed group scanner.")
-@app_commands.guild_only()
-@app_commands.checks.has_permissions(manage_guild=True)
-async def gfind_stop(interaction: discord.Interaction):
-    if not bot.scanner_task or bot.scanner_task.done():
-        await interaction.response.send_message("No group scanner is currently running.", ephemeral=True)
-        return
-
-    bot.scanner_stats["running"] = False
-    bot.scanner_task.cancel()
-    await interaction.response.send_message(
-        f"🛑 Group scanner stopped. Total checked: **{bot.scanner_stats['scanned']:,}** | Hits: **{bot.scanner_stats['hits']}**.",
-        ephemeral=True,
-    )
-
-
-@bot.tree.command(name="gfind_status", description="Check live stats of the Roblox unclaimed group scanner.")
-@app_commands.guild_only()
-@app_commands.checks.has_permissions(manage_guild=True)
-async def gfind_status(interaction: discord.Interaction):
-    s = bot.scanner_stats
-    state = "🟢 Running" if s["running"] else "🔴 Stopped"
-    await interaction.response.send_message(
-        f"**Roblox Group Scanner — {state}**\n"
-        f"• **IDs Scanned:** `{s['scanned']:,}`\n"
-        f"• **Active Unclaimed Found:** `{s['unclaimed_active']:,}`\n"
-        f"• **Hits (≥ {s['min_robux']:,} R$):** `{s['hits']}`\n"
-        f"• **Rate-Limit Pauses:** `{s['rate_limits']}`",
-        ephemeral=True,
-    )
-
-
-@bot.tree.command(name="gcheck", description="Verify a single Roblox Group ID (active, unclaimed, and public Robux).")
-@app_commands.guild_only()
-@app_commands.checks.has_permissions(manage_guild=True)
-@app_commands.describe(group_id="The Roblox Group ID to inspect")
-async def gcheck(interaction: discord.Interaction, group_id: app_commands.Range[int, 1, 999_999_999]):
-    await interaction.response.defer(ephemeral=True)
-    report, rate_limited = await bot.inspect_roblox_group(group_id)
-
-    if rate_limited:
-        await interaction.followup.send("⚠️ Roblox API rate-limited this request. Try again in a few seconds.", ephemeral=True)
-        return
-    if not report:
-        await interaction.followup.send(f"❌ Group `{group_id}` does not exist or could not be fetched.", ephemeral=True)
-        return
-
-    status_locked = "❌ Deactivated / Locked" if report["is_locked"] else "✅ Active"
-    status_owner = "✅ Unclaimed" if report["owner"] is None else f"❌ Owned by `{report['owner'].get('username', 'Unknown')}`"
-    status_entry = "✅ Open to Join" if report["public_entry"] else "❌ Closed / Approval Required"
-    funds_text = f"**{report['robux']:,} Robux**" if report["robux"] is not None else "🔒 Private / Hidden"
-
-    claimable = (not report["is_locked"]) and (report["owner"] is None) and report["public_entry"]
-    embed = discord.Embed(
-        title=f"{report['name']} (`{report['id']}`)",
-        url=report["url"],
-        color=discord.Color.green() if claimable else discord.Color.orange(),
-        description=(
-            f"**Group Status:** {status_locked}\n"
-            f"**Ownership:** {status_owner}\n"
-            f"**Entry:** {status_entry}\n"
-            f"**Public Funds:** {funds_text}\n"
-            f"**Members:** `{report['members']:,}`"
-        ),
-    )
-    await interaction.followup.send(embed=embed, ephemeral=True)
-
-
 @bot.tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     msg = f"Error: {error}"
@@ -785,11 +670,6 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         await interaction.followup.send(msg, ephemeral=True)
     else:
         await interaction.response.send_message(msg, ephemeral=True)
-
-
-@bot.event
-async def on_ready():
-    print(f"[Bot] Logged in as {bot.user} (ID: {bot.user.id})")
 
 
 if __name__ == "__main__":
